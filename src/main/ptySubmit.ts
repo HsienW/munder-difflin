@@ -25,12 +25,16 @@ import {
   promptOnScreen,
   promptTail,
   submitEncodingFor,
+  submitKeyName,
   submitStillPending,
   terminalReadyToReceive,
   typeAndSubmit,
+  withSubmitKeyPolicy,
+  type SubmitEncoding,
   type SubmitIo,
   type SubmitResult
 } from '../shared/providerAutomation';
+import { NO_KEY_REPLACEMENTS, submitKeyPolicyLogEntry, type SubmitKeyPolicy } from '../shared/consoleInput';
 import type { HookProofRecord } from './hookProof';
 import { codexScreenVerdict, codexStillPending } from '../shared/codexScreen';
 import { wakeIds } from '../shared/hiveNudge';
@@ -89,6 +93,10 @@ export interface PtySubmitDeps {
   /** Codex agents here run a launch prompt as their first turn (hive.ts gives each one) and fire SessionStart only
    *  with it: a queued send or a wake waits for that turn's Stop (codexLaunchOpen). Unset, Codex is typed into as before. */
   codexLaunchTurn?: boolean;
+  /** Which submit keys this host drops and what is pressed instead (shared/consoleInput.ts, #695). Asked once, at the
+   *  first delivery, and logged then: at startup the config may not be readable yet, nor the hive take a line. Unset,
+   *  or a read that throws: none replaced, every key as before. */
+  submitKeyPolicy?: () => SubmitKeyPolicy;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -129,6 +137,19 @@ export const CODEX_HOLD_ALERT_MS = 5 * 60_000;
  *  start, then it is typed as before: a Codex with no launch prompt, or whose hooks do not reach us, would wait for good. */
 export const CODEX_LAUNCH_WAIT_MS = 120_000;
 
+/**
+ * The submit key's fields of a `pty-submit` line: the key pressed, by name (never its bytes: the JSONL holds no ESC);
+ * the key a host that drops it had replaced; and how a gated first press waited (#695). A host no rule matches
+ * logs `key` alone, as before.
+ */
+export function submitKeyLogFields(encoding: SubmitEncoding, result: SubmitResult): Record<string, unknown> {
+  return {
+    key: submitKeyName(encoding.key),
+    ...(encoding.replacedKey !== undefined ? { replaced: submitKeyName(encoding.replacedKey) } : {}),
+    ...(result.firstPressGate !== undefined ? { firstPressGate: result.firstPressGate, gateMs: result.gateMs ?? null } : {})
+  };
+}
+
 export class PtySubmitter {
   private chains = new Map<string, Promise<unknown>>();
   private readyPids = new Map<string, number>();
@@ -161,6 +182,12 @@ export class PtySubmitter {
   /** Codex terminals whose screen is not the prompt: why, since when, and in
    *  which process (a restart under the same id starts afresh). */
   private codexHeld = new Map<string, { reason: string; since: number; alerted: boolean; pid: number | null }>();
+  /** The submit key policy, read at the first delivery: undefined until then, null when there is none. */
+  private keyPolicy: SubmitKeyPolicy | null | undefined;
+  /** Why reading the policy threw, for its log line; null when it did not. */
+  private policyError: string | null = null;
+  /** The policy's one log line is written. */
+  private policyLogged = false;
   private now: () => number;
   private sleep: (ms: number) => Promise<void>;
 
@@ -256,7 +283,27 @@ export class PtySubmitter {
     return repeat;
   }
 
+  /**
+   * The submit key policy, read once. A read that throws replaces nothing (every key as before) and is said in the
+   * policy's own line. That line is written once per run of the app; a log that throws is not this delivery's
+   * failure, and is tried again at the next.
+   */
+  private submitKeyPolicy(): SubmitKeyPolicy | null {
+    if (this.keyPolicy === undefined) {
+      try { this.keyPolicy = this.deps.submitKeyPolicy?.() ?? null; }
+      catch (e) { this.keyPolicy = null; this.policyError = e instanceof Error ? e.message : String(e); }
+    }
+    if (!this.policyLogged && (this.keyPolicy || this.policyError !== null)) {
+      try {
+        this.deps.log(this.keyPolicy ? submitKeyPolicyLogEntry(this.keyPolicy) : { kind: 'submit-key-policy', replaces: [], error: this.policyError });
+        this.policyLogged = true;
+      } catch { /* the hive cannot take a line yet */ }
+    }
+    return this.keyPolicy;
+  }
+
   private async run(req: PtySubmitRequest): Promise<SubmitResult> {
+    const keyPolicy = this.submitKeyPolicy();
     // Crossed out while it waited on this terminal's chain.
     if (this.isWithdrawn(req)) return this.withdrawnEnd(req);
     const originalText = req.text;
@@ -286,7 +333,7 @@ export class PtySubmitter {
     if (!info) throw new Error(`pty gone: ${req.ptyId}`);
     const grid = { cols: info.cols, rows: info.rows };
     const version = req.provider === 'claude' ? await this.deps.claudeVersion(req.ptyId).catch(() => null) : null;
-    const encoding = submitEncodingFor(req.provider, req.text, version);
+    const encoding = withSubmitKeyPolicy(submitEncodingFor(req.provider, req.text, version), keyPolicy?.replaceDropped ?? NO_KEY_REPLACEMENTS);
     const idle = req.idle !== false;
     const proof = this.deps.proof;
     const agentId = req.agentId;
@@ -440,7 +487,7 @@ export class PtySubmitter {
       chars: req.text.length,
       bracketed: encoding.bracketed,
       pastes: encoding.pastes,
-      key: encoding.key === '\r' ? 'cr' : 'csi-u',
+      ...submitKeyLogFields(encoding, result),
       slash: encoding.slash,
       pressOnly: req.pressOnly === true,
       idle,

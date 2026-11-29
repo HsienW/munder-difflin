@@ -10,6 +10,13 @@ import { expandTilde } from './fs';
 import { buildPtyEnv } from './ptyEnv';
 import { commonBinDirs, findCommandOnPath, forgetShellLookups, isSafeCommandName, shellPathGeneration, userShellPath, windowsFallbackCandidates } from './shellEnv';
 
+/**
+ * Windows: spawn through node-pty's bundled conpty.dll and OpenConsole instead of the system's inbox conhost. Off,
+ * as node-pty's own default always was here. One name for the spawn and for the console's description
+ * (shared/consoleInput.ts), so the two cannot disagree about which console reads an agent's input (#695).
+ */
+export const PTY_USE_CONPTY_DLL = false;
+
 /** APPEND the hive's bundled-node dir (`<HIVE_ROOT>/bin/runtime`, which holds a
  *  shim literally named `node`) to a child's PATH.
  *
@@ -900,7 +907,8 @@ export class PtyManager {
         // Inherited env minus the parent Claude session's identity markers,
         // then the app's defaults and locale, then per-agent values — see
         // ptyEnv.ts for why the strip exists and why it is prefix-based.
-        env: buildPtyEnv(process.env, userPath, opts.env)
+        env: buildPtyEnv(process.env, userPath, opts.env),
+        useConptyDll: PTY_USE_CONPTY_DLL
       });
 
       // Capture THIS session object so the proc's callbacks can tell whether the

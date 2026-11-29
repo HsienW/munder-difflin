@@ -273,6 +273,13 @@ export const PTY_SUBMIT_DELAY_MS = 240;
  * the stuck outcome and the log line.
  */
 export const CLAUDE_SUBMIT_KEY = '\x1b[13u';
+/** A plain Return. Every host delivers it: it is the key a person's Enter sends. */
+export const PLAIN_RETURN_KEY = '\r';
+/** The log's name for each submit key. A key not listed logs as 'other', never as another key's name. */
+export const SUBMIT_KEY_NAMES: Readonly<Record<string, string>> = Object.freeze({ [CLAUDE_SUBMIT_KEY]: 'csi-u', [PLAIN_RETURN_KEY]: 'cr' });
+export function submitKeyName(key: string): string {
+  return Object.prototype.hasOwnProperty.call(SUBMIT_KEY_NAMES, key) ? SUBMIT_KEY_NAMES[key] : 'other';
+}
 /** The oldest Claude Code proven to read CLAUDE_SUBMIT_KEY as Enter. Older
  *  versions keep `\r`, which submits after a bracketed paste too. */
 export const CLAUDE_CSI_U_FLOOR: readonly [number, number, number] = [2, 1, 282];
@@ -291,6 +298,27 @@ export interface SubmitEncoding {
   pastes: number;
   /** A slash command: one press, no blind retry (it may open a menu). */
   slash: boolean;
+  /** How the first press waits after the text. Unset: PTY_SUBMIT_DELAY_MS alone, as always. 'ingest': that delay,
+   *  then until the screen shows the text in the box (the CLI has read it), at most PTY_INGEST_WAIT_MS (#695). */
+  firstPressGate?: FirstPressGate;
+  /** The key this encoding would have pressed, when a host that drops it made it `key` instead. For the log only. */
+  replacedKey?: string;
+}
+
+/** A wait before the first press. One kind so far; a provider or host that needs another adds a value here. */
+export type FirstPressGate = 'ingest';
+
+/**
+ * The encoding a host needs (#695). A key the host drops is never pressed: a plain Return is, from the first press,
+ * and the first press waits until the screen shows the CLI has read the text, so the Return cannot share a read with
+ * it and turn into a newline inside a paste (the 0.5.5 slow-machine bug above; evidence-695 V1: the Return sent 240 ms
+ * after raw text into a reader frozen 1 s submitted 0 of 10; V2: sent once the text showed, 160 of 160).
+ * Nothing to replace: the same object, so a host no rule matches types exactly as before.
+ */
+export function withSubmitKeyPolicy(encoding: SubmitEncoding, replaceDropped: ReadonlyMap<string, string>): SubmitEncoding {
+  const replacement = replaceDropped.get(encoding.key);
+  if (!replacement || replacement === encoding.key) return encoding;
+  return { ...encoding, key: replacement, replacedKey: encoding.key, firstPressGate: 'ingest' };
 }
 
 /** A message cannot end its own paste: the markers are taken out. */
@@ -426,6 +454,12 @@ export const PTY_SUBMIT_MAX_PRESSES = 4;
 /** After the last press, how long proof may still arrive. */
 export const PTY_FINAL_WAIT_MS = 4_000;
 export const PTY_PROOF_POLL_MS = 150;
+/** Longest a gated first press waits for the screen to show the text, from when it was written: the first retry's
+ *  gap, so an unreadable screen gets its Return about 4 s after the text and never later (#695). */
+export const PTY_INGEST_WAIT_MS = PTY_RETRY_AFTER_MS;
+/** Reads in a row that must show the text before a gated first press. One: a Return 0 ms after the text showed was
+ *  submitted 160 of 160 on Claude 2.1.317, with and without paste markers, the reader frozen 1 s or not (evidence-695 V2). */
+export const INGEST_STABLE_READS = 1;
 
 /** `gone` is main's answer to a press-only request when the process the text
  *  was typed into has exited or been replaced: the box is gone with it, so the
@@ -444,7 +478,22 @@ export interface SubmitResult {
   /** Unconfirmed: the agent moved after our press and took no prompt. Its Enter may have answered something on the
    *  screen, or the prompt's own hook was lost: never typed again by itself; the person decides (trigger-prompt-058). */
   moved?: true;
+  /** A gated first press (SubmitEncoding.firstPressGate): how its wait ended. Unset when the encoding has no gate. */
+  firstPressGate?: FirstPressGateResult;
+  /** How long that wait took, ms. */
+  gateMs?: number;
 }
+
+/**
+ * How a gated first press's wait ended:
+ *  - 'ingested': the screen showed the text in the box; the key went at once;
+ *  - 'timeout': it never did by PTY_INGEST_WAIT_MS (a screen that cannot be read, no window, a box misread); the key
+ *    went then, as an ungated encoding's first retry would;
+ *  - 'proved': the CLI took the text before any press of ours (a person's Enter); nothing was pressed;
+ *  - 'left': the text left the box with no press of ours; nothing was pressed.
+ * 'not-gated' is the start value, never returned.
+ */
+export type FirstPressGateResult = 'not-gated' | 'ingested' | 'proved' | 'left' | 'timeout';
 
 export interface SubmitIo {
   write: (data: string) => Promise<void>;
@@ -558,8 +607,11 @@ export async function typeAndSubmit(io: SubmitIo, plan: SubmitPlan): Promise<Sub
   let goneReads = 0;
   let goneUnpressed = false;
   let elsewhere = false;
+  // The first press gate's end and wait, said on every result once it ran (an encoding without a gate: never).
+  let gate: FirstPressGateResult = 'not-gated';
+  let gateMs = 0;
   const result = (outcome: SubmitOutcome, proof: SubmitProof): SubmitResult =>
-    ({ outcome, proof, presses, ms: io.now() - started });
+    ({ outcome, proof, presses, ms: io.now() - started, ...(gate === 'not-gated' ? {} : { firstPressGate: gate, gateMs }) });
 
   if (!plan.pressOnly) {
     if (!(await io.safeToType())) return result('held', 'none');
@@ -589,7 +641,35 @@ export async function typeAndSubmit(io: SubmitIo, plan: SubmitPlan): Promise<Sub
     presses += 1;
   };
 
-  if (!plan.pressOnly) await io.sleep(PTY_SUBMIT_DELAY_MS);
+  // THE FIRST PRESS GATE (#695). An encoding whose key replaced one its host drops is a plain Return, and a Return
+  // the CLI reads together with the text is a newline in a paste: it waits, after the usual delay, until the screen
+  // shows the text in the box (the CLI has read it), so the Return lands in a later read. Through proof(), the reader
+  // the loop below uses, so what it saw carries on there. Never longer than PTY_INGEST_WAIT_MS from the write: a screen
+  // that cannot be read or is misread gets its Return then, as an ungated first retry would. Text already in the box
+  // (pressOnly) is not gated: it was read long ago.
+  if (!plan.pressOnly) {
+    await io.sleep(PTY_SUBMIT_DELAY_MS);
+    if (enc.firstPressGate === 'ingest') {
+      const gateStarted = io.now();
+      const until = started + PTY_INGEST_WAIT_MS;
+      let pendingReads = 0;
+      let gateProof: SubmitProof | null = null;
+      for (;;) {
+        gateProof = await proof();
+        // With no press of ours only a hook proves it: a person's Enter on our text, or a slash command's own event.
+        if (gateProof) { gate = 'proved'; break; }
+        if (goneUnpressed) { gate = 'left'; break; }
+        pendingReads = lastPending === true ? pendingReads + 1 : 0;
+        if (pendingReads >= INGEST_STABLE_READS) { gate = 'ingested'; break; }
+        if (io.now() >= until) { gate = 'timeout'; break; }
+        await io.sleep(PTY_PROOF_POLL_MS);
+      }
+      gateMs = io.now() - gateStarted;
+      io.log?.(`first press gate: ${gate} after ${gateMs} ms`);
+      if (gateProof) return result('submitted', gateProof);
+      if (goneUnpressed) return { ...result(plan.wake === true ? 'gone' : 'unconfirmed', 'none'), left: true };
+    }
+  }
   await press();
   const once = enc.slash;
   const maxAttempts = once ? 1 : PTY_SUBMIT_MAX_PRESSES;

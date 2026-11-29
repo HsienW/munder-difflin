@@ -11,9 +11,10 @@ import { spawn } from 'node:child_process';
 import { rmSync, existsSync, readFileSync, readdirSync, statSync, cpSync, writeFileSync, unlinkSync, mkdirSync, renameSync, lstatSync, readlinkSync, symlinkSync, realpathSync } from 'node:fs';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { join, resolve, sep, basename, dirname, isAbsolute } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, release as readOsReleaseString } from 'node:os';
 import { fileBackedMessage } from './submitMessageFile';
-import { PtyManager, type SpawnOptions } from './pty';
+import { PtyManager, PTY_USE_CONPTY_DLL, type SpawnOptions } from './pty';
+import { consoleInputProfileFor, submitKeyPolicyFor, SUBMIT_KEY_FALLBACK_ENV, type SubmitKeyPolicy } from '../shared/consoleInput';
 import { createSpawnAgent, type AgentRun, type AgentSpawnOptions, type SpawnResult } from '../core/spawnAgent';
 import { draftForTest } from '../core/integrationTest';
 import { setGitPrivateRoot } from '../core/gitSafe';
@@ -4906,6 +4907,23 @@ ipcMain.handle('hive:endedAgents', () => {
 // Autosend (0.5.5): every automated message goes through ONE submitter per
 // terminal, in main (ptySubmit.ts). The renderer answers for the screen and a
 // person's draft (terminal:probe), matched by id, with a 300 ms timeout.
+/** os.release(), or null when reading it threw: the submit key policy then says 'detect-failed' and types as always. */
+function readOsRelease(): string | null {
+  try { return readOsReleaseString(); } catch { return null; }
+}
+/**
+ * Which submit keys this computer's console drops (#695: Windows 10's inbox conhost drops Claude's CSI u Enter).
+ * PtySubmitter asks once, at the first delivery, so config.json is read when the app is up, not at module load. A
+ * failure to read anything is a policy that replaces nothing, and its log line says why.
+ */
+function readSubmitKeyPolicy(): SubmitKeyPolicy {
+  const profile = consoleInputProfileFor({ platform: process.platform, osRelease: readOsRelease(), usesBundledConpty: PTY_USE_CONPTY_DLL });
+  let configValue: unknown;
+  // readConfig serves defaults for a missing or damaged config.json (and keeps the damaged file); a throw here is
+  // still only the setting unread, never a delivery stopped.
+  try { configValue = readConfig().submitKeyFallback; } catch { configValue = undefined; }
+  return submitKeyPolicyFor(profile, process.env[SUBMIT_KEY_FALLBACK_ENV], configValue);
+}
 const terminalProbes = new TerminalProbes();
 ipcMain.on('terminal:probe:reply', (_evt, msg: { id?: unknown } | undefined) => terminalProbes.reply(msg?.id, msg));
 const ptySubmitter = new PtySubmitter({
@@ -4938,6 +4956,7 @@ const ptySubmitter = new PtySubmitter({
   },
   // hive.ts starts every Codex agent with its launch prompt.
   codexLaunchTurn: true,
+  submitKeyPolicy: readSubmitKeyPolicy,
   log: (e) => { try { hive.appendLog(e); } catch { /* hive not bootstrapped yet */ } }
 });
 /** The sources a window may submit under (ptySubmit.ts SubmitSource). */
