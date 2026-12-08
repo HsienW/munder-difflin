@@ -134,14 +134,15 @@ export function submitKeyHostId(print: SubmitKeyHostPrint): string {
 
 /**
  * What a finished send says about its first key, or null when it says nothing:
- *  - with learned keys (`learned`): only a stuck send, which forgets them;
+ *  - with learned keys (`learned`): only a stuck send with a press written, which forgets them. Every press refused
+ *    (a person typing, a prompt on screen) is stuck with none: the learned key never went out, so it says nothing;
  *  - with a retry key: dropped when a retry key press found our text still in the box after the first key, and the
  *    retry key is what proved it; taken when the first press of the key proved it. A press only pass, an unconfirmed
  *    or held send: nothing.
  */
 export function observeSubmitKey(encoding: SubmitEncoding, result: SubmitResult, learned: boolean): SubmitKeyObservation | null {
   if (learned) {
-    return result.outcome === 'stuck' && encoding.replacedKey !== undefined ? { kind: 'learned-key-failed', key: encoding.replacedKey } : null;
+    return result.outcome === 'stuck' && result.presses > 0 && encoding.replacedKey !== undefined ? { kind: 'learned-key-failed', key: encoding.replacedKey } : null;
   }
   if (encoding.retryKey === undefined || result.outcome !== 'submitted') return null;
   // provedBy is a key's name: two keys without one both name as 'other', and which of them sent cannot be told.

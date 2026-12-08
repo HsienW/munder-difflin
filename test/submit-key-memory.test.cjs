@@ -84,6 +84,8 @@ test('observeSubmitKey: the key that sent on its first press is a key taken', ()
 test('observeSubmitKey: with learned keys only a stuck send speaks, and it is a failed learned key', () => {
   const enc = learnedEncoding('hello');
   assert.deepEqual(observeSubmitKey(enc, { outcome: 'stuck', proof: 'none', presses: 4, ms: 32000 }, true), FAILED);
+  // Every press refused (a person typing, a prompt on screen): stuck with no press, and the learned key never went out.
+  assert.equal(observeSubmitKey(enc, { outcome: 'stuck', proof: 'none', presses: 0, ms: 32000 }, true), null);
   assert.equal(observeSubmitKey(enc, { outcome: 'submitted', proof: 'hook', presses: 1, ms: 300 }, true), null);
   assert.equal(observeSubmitKey(enc, { outcome: 'unconfirmed', proof: 'none', presses: 4, ms: 32000 }, true), null);
 });
@@ -319,6 +321,8 @@ function console_(policy, options = {}) {
     log: (entry) => logs.push(entry),
     submitKeyPolicy: () => policy,
     ...(memory ? { submitKeyMemory: memory } : {}),
+    // `t.refusePresses`: a person holds the input once our text is in the box, so every press is refused.
+    inputHeld: (agentId) => t.refusePresses === true && term(agentId).box !== '',
     now: () => clock,
     sleep: async (ms) => { clock += ms; }
   });
@@ -397,6 +401,24 @@ test('a restart under the same id uses the host hint; a Claude upgrade misses it
   assert.equal(upgraded.presses, 2);
   assert.deepEqual(t.keysOf('pty-1').slice(-2), ['csi-u', 'cr']);
   assert.equal('keySource' in t.sendLines().pop(), false);
+});
+
+test('a learned key is kept when every press of a send was refused: it never went out', async () => {
+  const memory = new SubmitKeyMemory();
+  const t = console_(WINDOWS_11_POLICY, { memory });
+  await t.send('pty-1', msg(1));
+  await t.send('pty-7', msg(7));
+  assert.equal(memory.replacementsFor({ ptyId: 'pty-1', pid: 4242 }, HOST).layer, 'process');
+  const linesBefore = t.memoryLines().length;
+  t.refusePresses = true;
+  const refused = await t.send('pty-1', msg(2));
+  assert.equal(refused.outcome, 'stuck');
+  assert.equal(refused.presses, 0);
+  assert.equal(t.sendLines().pop().keySource, 'process');
+  // Nothing forgotten, on either layer, and no memory line for it.
+  assert.equal(memory.replacementsFor({ ptyId: 'pty-1', pid: 4242 }, HOST).layer, 'process');
+  assert.equal(memory.replacementsFor({ ptyId: 'pty-2', pid: 9999 }, HOST).layer, 'host');
+  assert.equal(t.memoryLines().length, linesBefore);
 });
 
 test('a learned key that ends stuck is forgotten, and the next send starts on CSI u again', async () => {
