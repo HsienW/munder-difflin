@@ -490,6 +490,8 @@ export interface HarnessConfig {
   opus55DefaultMigrated?: boolean;
   /** One-time guard for `migrateCompactBarV056`. */
   compactBarMigratedV056?: boolean;
+  /** One-time guard for `migrateMcpWriteTier`. */
+  mcpWriteTierMigrated?: boolean;
 
   // ─── Memory reflection (the memory job, main/reflect.ts) ───────────────────
   // 0.5.6: the job is plain file work, no model. It moves the oldest text of
@@ -707,6 +709,7 @@ let triggersMigrationRan = false;
 let tempsMigrationRan = false;
 let opus55MigrationRan = false;
 let compactBarMigrationRan = false;
+let mcpWriteTierMigrationRan = false;
 
 /** The defaults this app shipped before 0.5.3 made Opus 5.5 the Claude default. */
 export const PRE_OPUS55_DEFAULT_MODEL = 'claude-fable-5';
@@ -847,6 +850,44 @@ function migrateCompactBarV056(cfg: HarnessConfig): HarnessConfig {
   }
 }
 
+/** The MCP servers that were safe read only, and on by default, up to 0.5.5
+ *  and are in the 'write' tier since 0.5.6 (shared/mcpCatalog.ts). */
+export const PRE_V056_DEFAULT_ON_WRITE_MCP = ['filesystem', 'git'] as const;
+
+/** Up to 0.5.5 every save wrote the default `enabled: true` for these, which
+ *  hive.ts now reads as consent. Turn it off once; a later `true` is a yes. */
+export function withMcpWriteTier(cfg: HarnessConfig): HarnessConfig {
+  const next: HarnessConfig = { ...cfg, mcpWriteTierMigrated: true };
+  const rows = cfg.mcpDefaults;
+  if (rows && PRE_V056_DEFAULT_ON_WRITE_MCP.some((id) => rows[id]?.enabled === true)) {
+    const fixed = { ...rows };
+    for (const id of PRE_V056_DEFAULT_ON_WRITE_MCP) {
+      if (fixed[id]?.enabled === true) fixed[id] = { ...fixed[id], enabled: false };
+    }
+    next.mcpDefaults = fixed;
+  }
+  return next;
+}
+function migrateMcpWriteTier(cfg: HarnessConfig): HarnessConfig {
+  if (cfg.mcpWriteTierMigrated || mcpWriteTierMigrationRan) return cfg;
+  mcpWriteTierMigrationRan = true;
+  const next = withMcpWriteTier(cfg);
+  try {
+    persistConfig(next);
+  } catch (e) {
+    // Unlike the migrations above, this one fails closed: the servers stay
+    // off for this read, and the next read of a changed file tries again.
+    mcpWriteTierMigrationRan = false;
+    console.error('[config] could not save the MCP write tier migration; filesystem and git stay off until it is saved:', e);
+  }
+  return next;
+}
+
+/** What a config that starts fresh (no file yet, or a reset) already has:
+ *  the guards of the one-time migrations that must never run on it. Kept out
+ *  of DEFAULTS, which fills in every old file too. */
+const NEW_CONFIG_GUARDS: Partial<HarnessConfig> = { mcpWriteTierMigrated: true };
+
 /**
  * THE LAST READ, KEPT (0.5.5, Stanley's idle audit item 7). readConfig runs
  * everywhere, twice every 1.5 s from the router alone, and each call parsed the
@@ -881,7 +922,7 @@ function readWhole(): HarnessConfig {
   // No file yet = a first run with nothing to migrate; the defaults ARE the
   // post-migration shape. Deliberately does not persist — a bare read must not
   // conjure a config.json before onboarding has written one.
-  if (!existsSync(p)) { lastRead = null; configDamage.read(p, 'object'); return withResponseStyleDefault(withTriggerDefaults({ ...DEFAULTS })); }
+  if (!existsSync(p)) { lastRead = null; configDamage.read(p, 'object'); return withResponseStyleDefault(withTriggerDefaults({ ...DEFAULTS, ...NEW_CONFIG_GUARDS })); }
   let id: { ino: number; size: number; mtimeMs: number } | null = null;
   try { const st = statSync(p); id = { ino: st.ino, size: st.size, mtimeMs: st.mtimeMs }; } catch { id = null; }
   if (id && lastRead && lastRead.path === p && lastRead.ino === id.ino && lastRead.size === id.size && lastRead.mtimeMs === id.mtimeMs) {
@@ -901,7 +942,7 @@ function readWhole(): HarnessConfig {
   try {
     const parsed = read.value as Partial<HarnessConfig>;
     const cfg = withResponseStyleDefault(
-      normalizeStoredHomes(migrateOpus55Default(migrateTempsOnV053(migrateTriggersV1(migrateCompactBarV056(withTriggerDefaults({ ...DEFAULTS, ...parsed }))))))
+      normalizeStoredHomes(migrateOpus55Default(migrateTempsOnV053(migrateTriggersV1(migrateCompactBarV056(migrateMcpWriteTier(withTriggerDefaults({ ...DEFAULTS, ...parsed })))))))
     );
     // A migration above may have saved the file, which changes its identity:
     // keep the result against the identity AFTER, or the next read misses once.
@@ -1200,12 +1241,12 @@ function sanitizeAvatars(raw: unknown): CustomAvatar[] {
  *  onboarding again. Used by the "reset & start over" flow. */
 export function resetConfig(): HarnessConfig {
   // Saved like any other change, so a reset announces itself too.
-  persistConfig({ ...DEFAULTS }, { overDamaged: true });
+  persistConfig({ ...DEFAULTS, ...NEW_CONFIG_GUARDS }, { overDamaged: true });
   // Drop the migration latch too: the file on disk is back to `triggersMigratedV1:
   // false`, and a latch left set would keep the flag from ever being written again
   // in this process. The migration itself is a no-op on defaults either way.
   triggersMigrationRan = false;
-  return withResponseStyleDefault(withTriggerDefaults({ ...DEFAULTS }));
+  return withResponseStyleDefault(withTriggerDefaults({ ...DEFAULTS, ...NEW_CONFIG_GUARDS }));
 }
 
 /** Model ids by tier (Lane A #6.4). Kept in sync with the claude list in
