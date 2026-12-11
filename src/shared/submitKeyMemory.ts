@@ -43,9 +43,8 @@ export interface LearnedSubmitKey {
 }
 
 /**
- * Where learned keys live, by id. In memory for now. A process store holds a key only while its count does
- * (learnCount evicts both), so it must start empty and belong to one memory: a store on disk or a shared one would keep
- * keys with no count, past SUBMIT_KEY_MEMORY_MAX_PROCESSES. The host store bounds itself (evictOldest).
+ * Where learned keys live, by id. In memory for now. A process key lives only as long as its count (learnCount), so a
+ * process store must start empty and serve one memory. The host store bounds itself.
  */
 export interface SubmitKeyMemoryStore {
   get(id: string): LearnedSubmitKey | undefined;
@@ -139,13 +138,9 @@ export function submitKeyHostId(print: SubmitKeyHostPrint): string {
 
 /**
  * What a finished send says about its first key, or null when it says nothing:
- *  - with learned keys (`learned`): a stuck send with a press written, which forgets them. Every press refused
- *    (a person typing, a prompt on screen) is stuck with none: the learned key never went out, so it says nothing.
- *    Also a send whose first press gate timed out and whose later press found our text still in the box (againOnText):
- *    that first Return went out before the screen showed the text read, and did not send it, so it may have become
- *    a newline in it (one late CSI u can teach a key wrongly). A gate that saw the text read says nothing, however
- *    many presses followed: that Return was read on its own. Nor does a later press on an unread screen: a late hook
- *    looks the same there as a Return that did not send;
+ *  - with learned keys (`learned`): a stuck send with a press written (every press refused says nothing: the key never
+ *    went out), or a send whose gate timed out and whose later press found our text still in the box (againOnText):
+ *    that Return may have become a newline in it. A gate that saw the text read, or an unread screen, says nothing;
  *  - with a retry key: dropped when a retry key press found our text still in the box after the first key, and the
  *    retry key is what proved it; taken when the first press of the key proved it. A press only pass, an unconfirmed
  *    or held send: nothing.

@@ -497,9 +497,8 @@ export interface SubmitResult {
   /** A press of the retry key, after one of the key, found our text still in the box: the key had not sent it by then
    *  (submitKeyMemory.ts learns from this). Unset when no such press was written. */
   retryOnText?: true;
-  /** With a key that replaced another from the first press (replacedKey): a press after the first found our text still
-   *  in the box, so the press before had not sent it (submitKeyMemory.ts forgets a learned key on it). Unset when no
-   *  such press was written, an unread screen included: a later press there shows nothing about the one before. */
+  /** A replaced key (replacedKey): a later press found our text still in the box, so the press before had not sent it
+   *  (submitKeyMemory.ts). Unset on an unread screen. */
   againOnText?: true;
 }
 
