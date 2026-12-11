@@ -42,7 +42,11 @@ export interface LearnedSubmitKey {
   pid?: number;
 }
 
-/** Where learned keys live, by id. In memory for now; a store on disk can take its place without the rest changing. */
+/**
+ * Where learned keys live, by id. In memory for now. A process store holds a key only while its count does
+ * (learnCount evicts both), so it must start empty and belong to one memory: a store on disk or a shared one would keep
+ * keys with no count, past SUBMIT_KEY_MEMORY_MAX_PROCESSES. The host store bounds itself (evictOldest).
+ */
 export interface SubmitKeyMemoryStore {
   get(id: string): LearnedSubmitKey | undefined;
   set(id: string, entry: LearnedSubmitKey): void;
@@ -66,7 +70,8 @@ export const SUBMIT_KEY_MEMORY_MAX_LEARNS = 2;
 export const SUBMIT_KEY_MEMORY_HOST_PROOFS = 2;
 /** Host hints kept; the oldest goes first. */
 export const SUBMIT_KEY_MEMORY_MAX_HOSTS = 16;
-/** Terminals whose learned key and counts are kept; the oldest goes first. Nothing tells the memory a terminal closed. */
+/** Terminals whose counts are kept, each with its learned key; the first counted goes first, its key with it. Nothing
+ *  tells the memory a terminal closed. */
 export const SUBMIT_KEY_MEMORY_MAX_PROCESSES = 64;
 
 /** Which layer a send's keys came from: null when nothing was learned. */
@@ -134,15 +139,24 @@ export function submitKeyHostId(print: SubmitKeyHostPrint): string {
 
 /**
  * What a finished send says about its first key, or null when it says nothing:
- *  - with learned keys (`learned`): only a stuck send with a press written, which forgets them. Every press refused
- *    (a person typing, a prompt on screen) is stuck with none: the learned key never went out, so it says nothing;
+ *  - with learned keys (`learned`): a stuck send with a press written, which forgets them. Every press refused
+ *    (a person typing, a prompt on screen) is stuck with none: the learned key never went out, so it says nothing.
+ *    Also a send whose first press gate timed out and whose later press found our text still in the box (againOnText):
+ *    that first Return went out before the screen showed the text read, and did not send it, so it may have become
+ *    a newline in it (one late CSI u can teach a key wrongly). A gate that saw the text read says nothing, however
+ *    many presses followed: that Return was read on its own. Nor does a later press on an unread screen: a late hook
+ *    looks the same there as a Return that did not send;
  *  - with a retry key: dropped when a retry key press found our text still in the box after the first key, and the
  *    retry key is what proved it; taken when the first press of the key proved it. A press only pass, an unconfirmed
  *    or held send: nothing.
  */
 export function observeSubmitKey(encoding: SubmitEncoding, result: SubmitResult, learned: boolean): SubmitKeyObservation | null {
   if (learned) {
-    return result.outcome === 'stuck' && result.presses > 0 && encoding.replacedKey !== undefined ? { kind: 'learned-key-failed', key: encoding.replacedKey } : null;
+    if (encoding.replacedKey === undefined) return null;
+    const stuck = result.outcome === 'stuck' && result.presses > 0;
+    const pressedBlind = result.outcome === 'submitted' && result.presses > 1 && result.firstPressGate === 'timeout'
+      && result.againOnText === true;
+    return stuck || pressedBlind ? { kind: 'learned-key-failed', key: encoding.replacedKey } : null;
   }
   if (encoding.retryKey === undefined || result.outcome !== 'submitted') return null;
   // provedBy is a key's name: two keys without one both name as 'other', and which of them sent cannot be told.
@@ -219,15 +233,25 @@ export class SubmitKeyMemory {
     return known && known.pid === proc.pid ? known : undefined;
   }
 
-  /** This process's count, a fresh one when it has none: at most SUBMIT_KEY_MEMORY_MAX_PROCESSES, the oldest goes. */
+  /**
+   * This process's count, a fresh one when it has none: at most SUBMIT_KEY_MEMORY_MAX_PROCESSES, the oldest goes, and
+   * its learned key with it. A key is only learned once its count exists, so no key outlives its count: one without
+   * would learn again from zero, past SUBMIT_KEY_MEMORY_MAX_LEARNS. Room is made before the fresh count, key first:
+   * a store that throws leaves the oldest whole, and the next fresh count tries again.
+   */
   private learnCount(proc: SubmitKeyProcess): LearnCount {
     const known = this.countOf(proc);
     if (known) return known;
+    if (!this.learns.has(proc.ptyId) && this.learns.size >= SUBMIT_KEY_MEMORY_MAX_PROCESSES) {
+      const oldest = this.learns.keys().next();
+      if (!oldest.done) {
+        this.processes.delete(oldest.value);
+        this.learns.delete(oldest.value);
+      }
+    }
     const fresh: LearnCount = { pid: proc.pid, count: 0, stopped: false, took: false };
     this.learns.delete(proc.ptyId);
     this.learns.set(proc.ptyId, fresh);
-    const oldest = this.learns.keys().next();
-    if (this.learns.size > SUBMIT_KEY_MEMORY_MAX_PROCESSES && !oldest.done) this.learns.delete(oldest.value);
     return fresh;
   }
 
@@ -246,7 +270,6 @@ export class SubmitKeyMemory {
       if (!(own && own.pid === proc.pid && own.key === key && own.replacement === replacement)) {
         count.count += 1;
         this.processes.set(proc.ptyId, { ...entry, pid: proc.pid });
-        this.evictOldest(this.processes, proc.ptyId, SUBMIT_KEY_MEMORY_MAX_PROCESSES);
         changes.push({ change: 'learned', layer: 'process', ...named, reason: 'first-key-dropped' });
       }
     }
