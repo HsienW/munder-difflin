@@ -27,7 +27,8 @@ const {
   SUBMIT_KEY_MEMORY_MAX_LEARNS,
   SUBMIT_KEY_MEMORY_MAX_PROCESSES,
   SubmitKeyMemory,
-  observeSubmitKey,
+  classifyKeyTrial,
+  keyTrialFor,
   submitKeyHostId,
   submitKeyHostPrint
 } = loadTs('src/shared/submitKeyMemory.ts');
@@ -62,72 +63,99 @@ test('policy: only where a send retries with a plain Return does it learn (Windo
   for (const policy of [WINDOWS_10_POLICY, MAC_POLICY, LINUX_POLICY, OFF_POLICY, ON_POLICY]) assert.equal(policy.learn, false);
 });
 
-test('observeSubmitKey: a retry key that sent text still in the box after the key is a dropped key', () => {
-  const enc = retryEncoding('hello');
-  assert.deepEqual(observeSubmitKey(enc, { outcome: 'submitted', proof: 'hook', presses: 2, ms: 4300, provedBy: 'cr', retryOnText: true }, false), DROPPED);
+// A press of the encoding's key, or of its retry key, with what the last read of the box showed just before it.
+const keyPress = (pending = null, ends = null) => ({ slot: 'key', pending, ends });
+const retryPress = (pending = true, ends = true) => ({ slot: 'retryKey', pending, ends });
+const PROBE = { kind: 'probe', key: CLAUDE_SUBMIT_KEY, retryKey: PLAIN_RETURN_KEY };
+const VERIFY = { kind: 'verify', replacedKey: CLAUDE_SUBMIT_KEY };
+const sentWith = (presses, extra = {}) => ({ outcome: 'submitted', proof: 'hook', presses, ms: 4300, ...extra });
+
+test('keyTrialFor: a send with a retry key is a probe of its key; one with a learned key verifies it', () => {
+  assert.deepEqual(keyTrialFor(true, retryEncoding('hello'), null, false), PROBE);
+  assert.deepEqual(keyTrialFor(true, learnedEncoding('hello'), 'process', false), VERIFY);
+  assert.deepEqual(keyTrialFor(true, learnedEncoding('hello'), 'host', false), VERIFY);
+  // A learned key that fails in a press only pass is still forgotten.
+  assert.deepEqual(keyTrialFor(true, learnedEncoding('hello'), 'process', true), VERIFY);
 });
 
-test('observeSubmitKey: a retry key proof without retryOnText, a held, unconfirmed or stuck send say nothing', () => {
-  const enc = retryEncoding('hello');
-  assert.equal(observeSubmitKey(enc, { outcome: 'submitted', proof: 'hook', presses: 2, ms: 4300, provedBy: 'cr' }, false), null);
-  for (const outcome of ['held', 'unconfirmed', 'stuck', 'gone']) {
-    assert.equal(observeSubmitKey(enc, { outcome, proof: 'none', presses: 2, ms: 4300, retryOnText: true }, false), null);
+test('keyTrialFor: a press only pass is no probe: its first press is a retry, or the key only because the box was unread', () => {
+  assert.equal(keyTrialFor(true, retryEncoding('hello'), null, true), null);
+});
+
+test('keyTrialFor: no trial where the policy does not learn, or with no retry key (macOS, Linux, Windows 10, off, on)', () => {
+  for (const policy of [WINDOWS_10_POLICY, MAC_POLICY, LINUX_POLICY, OFF_POLICY, ON_POLICY]) {
+    const enc = withSubmitKeyPolicy(submitEncodingFor('claude', 'hello', CLAUDE_VERSION), policy.replaceDropped, policy.retryWith);
+    for (const pressOnly of [false, true]) assert.equal(keyTrialFor(policy.learn, enc, null, pressOnly), null);
   }
+  // Windows 10's rule and on replace the key from the first press, as a learned key does: still no trial.
+  assert.equal(keyTrialFor(false, learnedEncoding('hello'), null, false), null);
+  // A policy that does not learn: no trial, whatever the keys.
+  assert.equal(keyTrialFor(false, retryEncoding('hello'), null, false), null);
+  assert.equal(keyTrialFor(false, learnedEncoding('hello'), 'process', false), null);
+  assert.equal(keyTrialFor(true, submitEncodingFor('claude', 'hello', CLAUDE_VERSION), null, false), null);
 });
 
-test('observeSubmitKey: the key that sent on its first press is a key taken', () => {
-  const enc = retryEncoding('hello');
-  assert.deepEqual(observeSubmitKey(enc, { outcome: 'submitted', proof: 'hook', presses: 1, ms: 900, provedBy: 'csi-u' }, false), TOOK);
-  // A press only pass starts on the retry key: it says nothing about the key.
-  assert.equal(observeSubmitKey(enc, { outcome: 'submitted', proof: 'hook', presses: 1, ms: 150, provedBy: 'cr' }, false), null);
-});
-
-test('observeSubmitKey: with learned keys a stuck send speaks, and it is a failed learned key', () => {
-  const enc = learnedEncoding('hello');
-  assert.deepEqual(observeSubmitKey(enc, { outcome: 'stuck', proof: 'none', presses: 4, ms: 32000 }, true), FAILED);
-  // Every press refused (a person typing, a prompt on screen): stuck with no press, and the learned key never went out.
-  assert.equal(observeSubmitKey(enc, { outcome: 'stuck', proof: 'none', presses: 0, ms: 32000 }, true), null);
-  assert.equal(observeSubmitKey(enc, { outcome: 'submitted', proof: 'hook', presses: 1, ms: 300 }, true), null);
-  assert.equal(observeSubmitKey(enc, { outcome: 'unconfirmed', proof: 'none', presses: 4, ms: 32000 }, true), null);
-});
-
-test('observeSubmitKey: with learned keys a send whose gate timed out and whose later press found the text still in the box is a failed learned key', () => {
-  const enc = learnedEncoding('hello');
-  const sent = (presses, firstPressGate, againOnText) => ({
-    outcome: 'submitted', proof: 'hook', presses, ms: 8300,
-    ...(firstPressGate ? { firstPressGate, gateMs: 3700 } : {}),
-    ...(againOnText ? { againOnText: true } : {})
-  });
-  // The first Return went out before the screen showed the text read, and the text was still there after it.
-  assert.deepEqual(observeSubmitKey(enc, sent(2, 'timeout', true), true), FAILED);
-  // Sent on that one Return, the key did its job.
-  assert.equal(observeSubmitKey(enc, sent(1, 'timeout'), true), null);
-  // A later press on an unread screen: a late hook looks the same as a Return that did not send.
-  assert.equal(observeSubmitKey(enc, sent(2, 'timeout'), true), null);
-  // The gate saw the text read (a slow hook took the second press), or there was no gate (a press only pass).
-  assert.equal(observeSubmitKey(enc, sent(2, 'ingested', true), true), null);
-  assert.equal(observeSubmitKey(enc, sent(2, undefined, true), true), null);
-  assert.equal(observeSubmitKey(enc, { ...sent(2, 'timeout', true), outcome: 'unconfirmed', proof: 'none' }, true), null);
-});
-
-test('observeSubmitKey: an encoding with no retry key says nothing (macOS, Windows 10, off, on)', () => {
-  const plain = submitEncodingFor('claude', 'hello', CLAUDE_VERSION);
-  assert.equal(observeSubmitKey(plain, { outcome: 'submitted', proof: 'hook', presses: 2, ms: 4300, provedBy: 'cr', retryOnText: true }, false), null);
-});
-
-test('observeSubmitKey: keys with no log name of their own are never learned from (both would name as other)', () => {
-  // A future agent's submit key, not yet in SUBMIT_KEY_NAMES: provedBy 'other' cannot tell which key sent.
+test('keyTrialFor: keys with no log name of their own are never probed (both would name as other); a learned one is still verified', () => {
   const unnamedFirst = { ...retryEncoding('hello'), key: '\x1b[13;1u' };
   const unnamedRetry = { ...retryEncoding('hello'), retryKey: '\x1b\r' };
   const bothUnnamed = { ...retryEncoding('hello'), key: '\x1b[13;1u', retryKey: '\x1b\r' };
   assert.equal(submitKeyName(bothUnnamed.key), submitKeyName(bothUnnamed.retryKey));
-  for (const enc of [unnamedFirst, unnamedRetry, bothUnnamed]) {
-    assert.equal(observeSubmitKey(enc, { outcome: 'submitted', proof: 'hook', presses: 2, ms: 4300, provedBy: 'other', retryOnText: true }, false), null);
-    assert.equal(observeSubmitKey(enc, { outcome: 'submitted', proof: 'hook', presses: 1, ms: 900, provedBy: 'other' }, false), null);
-  }
+  for (const enc of [unnamedFirst, unnamedRetry, bothUnnamed]) assert.equal(keyTrialFor(true, enc, null, false), null);
   // A learned key that ends stuck is still forgotten: forgetting is always safe.
   const learnedUnnamed = withSubmitKeyPolicy({ ...submitEncodingFor('claude', 'hello', CLAUDE_VERSION), key: '\x1b[13;1u' }, new Map([['\x1b[13;1u', PLAIN_RETURN_KEY]]));
-  assert.deepEqual(observeSubmitKey(learnedUnnamed, { outcome: 'stuck', proof: 'none', presses: 4, ms: 32000 }, true), { kind: 'learned-key-failed', key: '\x1b[13;1u' });
+  const trial = keyTrialFor(true, learnedUnnamed, 'process', false);
+  assert.deepEqual(trial, { kind: 'verify', replacedKey: '\x1b[13;1u' });
+  assert.deepEqual(classifyKeyTrial(trial, [keyPress(), keyPress(true)], { outcome: 'stuck', proof: 'none', presses: 2, ms: 32000 }), { kind: 'learned-key-failed', key: '\x1b[13;1u' });
+});
+
+test('classifyKeyTrial probe: the retry key, pressed last on our text at the end of the box, proved a dropped key', () => {
+  assert.deepEqual(classifyKeyTrial(PROBE, [keyPress(), retryPress()], sentWith(2)), DROPPED);
+  // A press of the key itself in between, on a box that could not be read: the retry key still sent it.
+  assert.deepEqual(classifyKeyTrial(PROBE, [keyPress(), keyPress(), retryPress()], sentWith(3)), DROPPED);
+});
+
+test('classifyKeyTrial probe: the key that sent on its one press is a key taken', () => {
+  assert.deepEqual(classifyKeyTrial(PROBE, [keyPress()], sentWith(1)), TOOK);
+  assert.equal(classifyKeyTrial(PROBE, [keyPress(), keyPress()], sentWith(2)), null);
+});
+
+test('classifyKeyTrial probe: anything not listed says nothing', () => {
+  for (const outcome of ['held', 'unconfirmed', 'stuck', 'gone']) {
+    assert.equal(classifyKeyTrial(PROBE, [keyPress(), retryPress()], { outcome, proof: 'none', presses: 2, ms: 4300 }), null);
+  }
+  assert.equal(classifyKeyTrial(PROBE, [], sentWith(0)), null);
+  // The key pressed last (the box unread at the retry): the late hook may be the first press's.
+  assert.equal(classifyKeyTrial(PROBE, [keyPress(), retryPress(), keyPress()], sentWith(3)), null);
+  // The key pressed last on our text at the end of the box: no retry key proved anything.
+  assert.equal(classifyKeyTrial(PROBE, [keyPress(), keyPress(true, true)], sentWith(2)), null);
+  // Shapes no send of a probe writes, kept out all the same: a first press of the retry key, a retry key press on a
+  // box not seen to end with our text.
+  assert.equal(classifyKeyTrial(PROBE, [retryPress()], sentWith(1)), null);
+  assert.equal(classifyKeyTrial(PROBE, [keyPress(), retryPress(true, null)], sentWith(2)), null);
+  assert.equal(classifyKeyTrial(PROBE, [keyPress(), retryPress(null, true)], sentWith(2)), null);
+});
+
+test('classifyKeyTrial verify: a stuck send with a press written is a failed learned key', () => {
+  assert.deepEqual(classifyKeyTrial(VERIFY, [keyPress(), keyPress(true), keyPress(true), keyPress(true)], { outcome: 'stuck', proof: 'none', presses: 4, ms: 32000 }), FAILED);
+  // Every press refused (a person typing, a prompt on screen): stuck with no press, and the learned key never went out.
+  assert.equal(classifyKeyTrial(VERIFY, [], { outcome: 'stuck', proof: 'none', presses: 0, ms: 32000 }), null);
+  assert.equal(classifyKeyTrial(VERIFY, [keyPress(true)], sentWith(1)), null);
+  assert.equal(classifyKeyTrial(VERIFY, [keyPress(), keyPress(true)], { outcome: 'unconfirmed', proof: 'none', presses: 2, ms: 32000 }), null);
+});
+
+test('classifyKeyTrial verify: a gate that timed out, and a later press that found the text still in the box, is a failed learned key', () => {
+  const gated = (gate) => sentWith(2, gate ? { firstPressGate: gate, gateMs: 3700 } : {});
+  // The first Return went out before the screen showed the text read, and the text was still there after it.
+  assert.deepEqual(classifyKeyTrial(VERIFY, [keyPress(), keyPress(true)], gated('timeout')), FAILED);
+  // Sent on that one Return, the key did its job, whatever the box showed before it.
+  assert.equal(classifyKeyTrial(VERIFY, [keyPress()], { ...gated('timeout'), presses: 1 }), null);
+  assert.equal(classifyKeyTrial(VERIFY, [keyPress(true)], { ...gated('timeout'), presses: 1 }), null);
+  // A later press on an unread screen: a late hook looks the same as a Return that did not send.
+  assert.equal(classifyKeyTrial(VERIFY, [keyPress(), keyPress(null)], gated('timeout')), null);
+  // The gate saw the text read (a slow hook took the second press), or there was no gate (a press only pass).
+  assert.equal(classifyKeyTrial(VERIFY, [keyPress(true), keyPress(true)], gated('ingested')), null);
+  assert.equal(classifyKeyTrial(VERIFY, [keyPress(true), keyPress(true)], gated()), null);
+  assert.equal(classifyKeyTrial(VERIFY, [keyPress(), keyPress(true)], { ...gated('timeout'), outcome: 'unconfirmed', proof: 'none' }), null);
 });
 
 test('submitKeyHostPrint: unknown version or profile gives no print; equal prints give equal ids', () => {
@@ -408,7 +436,7 @@ test('#980 with memory: the first send waits for the Return retry; every later o
   assert.equal(first.outcome, 'submitted');
   assert.equal(first.presses, 2);
   assert.equal(first.provedBy, 'cr');
-  assert.equal(first.retryOnText, true);
+  assert.deepEqual(t.keysOf('pty-1'), ['csi-u', 'cr']);
   assert.ok(first.ms >= PTY_SUBMIT_DELAY_MS + PTY_RETRY_AFTER_MS, String(first.ms));
   // The process learns at once; one send is not yet a host.
   assert.deepEqual(t.memoryLines().map((e) => [e.change, e.layer, e.from, e.to, e.ptyId]), [
@@ -515,7 +543,7 @@ test('a learned Return that needed a second press after its gate timed out is fo
   assert.equal(blind.outcome, 'submitted');
   assert.equal(blind.firstPressGate, 'timeout');
   assert.equal(blind.presses, 2);
-  assert.equal(blind.againOnText, true);
+  assert.deepEqual(t.keysOf('pty-1').slice(-2), ['cr', 'cr']);
   assert.deepEqual(t.memoryLines().slice(1).map((e) => [e.change, e.layer, e.reason]), [['cleared', 'process', 'learned-key-failed']]);
   assert.equal(memory.replacementsFor({ ptyId: 'pty-1', pid: 4242 }, HOST).layer, null);
   const keysBefore = t.keysOf('pty-1').length;
@@ -554,6 +582,88 @@ test('a learned Return is kept when the screen cannot be read and the hook comes
   assert.equal(t.memoryLines().length, linesBefore);
   assert.equal(memory.replacementsFor({ ptyId: 'pty-1', pid: 4242 }, HOST).layer, 'process');
   assert.deepEqual(t.hooks.map((h) => h.text), [msg(1), msg(2)]);
+});
+
+test('a press only pass on an unread screen whose CSI u meets a late hook of the earlier send: the host hint stays', async () => {
+  // Copilot on #1012: the pass falls back to CSI u on the unread box, and the hook that comes is the earlier send's.
+  const drops = [];
+  const t = console_(WINDOWS_11_POLICY, { drops });
+  await t.send('target', msg(1));
+  drops.push(CLAUDE_SUBMIT_KEY);
+  await t.send('pty-1', msg(2));
+  await t.send('pty-2', msg(3));
+  assert.deepEqual(t.memoryLines().map((e) => e.layer), ['process', 'process', 'host']);
+  drops.length = 0;
+  t.unreadable = true;
+  t.hookDelayMs = 6000;
+  const earlier = await t.send('target', '/model');
+  assert.equal(earlier.outcome, 'unconfirmed');
+  const hooksBefore = t.hooks.length;
+  const pass = await t.send('target', '/model', { pressOnly: true });
+  assert.equal(pass.outcome, 'submitted');
+  assert.equal(pass.provedBy, 'csi-u');
+  // No hook of its own: the earlier send's proved it. The memory heard nothing, and a new terminal keeps the hint.
+  assert.equal(t.hooks.length, hooksBefore);
+  assert.equal(t.memoryLines().length, 3);
+  t.unreadable = false;
+  t.hookDelayMs = 0;
+  await t.send('pty-3', msg(4));
+  assert.deepEqual(t.keysOf('pty-3'), ['cr']);
+  assert.equal(t.sendLines().pop().keySource, 'host');
+});
+
+test('a press only pass that falls back to CSI u, then sends on a Return: nothing learned from it', async () => {
+  const t = console_(WINDOWS_11_POLICY);
+  // Its first send held by a person: the text sits in the box, no press written.
+  t.refusePresses = true;
+  await t.send('pty-1', msg(1));
+  t.refusePresses = false;
+  // Unread until the pass's first press is written; then the box shows our text at its end.
+  Object.defineProperty(t, 'unreadable', { get: () => t.keysOf('pty-1').length === 0 });
+  const pass = await t.send('pty-1', msg(1), { pressOnly: true });
+  assert.equal(pass.outcome, 'submitted');
+  assert.deepEqual(t.keysOf('pty-1'), ['csi-u', 'cr']);
+  assert.deepEqual(t.memoryLines(), []);
+  // The next send still starts on CSI u: no key was learned.
+  const next = await t.send('pty-1', msg(2));
+  assert.deepEqual(t.keysOf('pty-1').slice(2, 3), ['csi-u']);
+  assert.equal('keySource' in t.sendLines().pop(), false);
+  assert.equal(next.outcome, 'submitted');
+});
+
+test('a learned key that ends stuck in a press only pass is still forgotten', async () => {
+  const memory = new SubmitKeyMemory();
+  const learning = console_(WINDOWS_11_POLICY, { memory });
+  await learning.send('pty-1', msg(1));
+  assert.equal(memory.replacementsFor({ ptyId: 'pty-1', pid: 4242 }, HOST).layer, 'process');
+  // The console now drops the plain Return too, and the text was left in the box.
+  const failing = console_(WINDOWS_11_POLICY, { drops: [CLAUDE_SUBMIT_KEY, PLAIN_RETURN_KEY], memory });
+  failing.refusePresses = true;
+  await failing.send('pty-1', msg(2));
+  failing.refusePresses = false;
+  const stuck = await failing.send('pty-1', msg(2), { pressOnly: true });
+  assert.equal(stuck.outcome, 'stuck');
+  assert.ok(stuck.presses > 0);
+  assert.deepEqual(failing.memoryLines().map((e) => [e.change, e.layer, e.reason]), [['cleared', 'process', 'learned-key-failed']]);
+  assert.equal(memory.replacementsFor({ ptyId: 'pty-1', pid: 4242 }, HOST).layer, null);
+});
+
+test('Windows 10 and on: a send whose first Return is lost reaches no store, and its result has no field the memory added', async () => {
+  for (const policy of [WINDOWS_10_POLICY, ON_POLICY]) {
+    let touched = 0;
+    const spy = () => {
+      const store = new InMemorySubmitKeyStore();
+      return new Proxy(store, { get: (target, prop) => { touched += 1; const v = target[prop]; return typeof v === 'function' ? v.bind(target) : v; } });
+    };
+    const t = console_(policy, { drops: [], memory: new SubmitKeyMemory(spy(), spy()) });
+    t.dropNextReturn = true;
+    const r = await t.send('pty-1', msg(1));
+    assert.equal(r.outcome, 'submitted');
+    assert.deepEqual(t.keysOf('pty-1'), ['cr', 'cr']);
+    assert.deepEqual(Object.keys(r).filter((k) => !['outcome', 'proof', 'presses', 'ms', 'left', 'behind', 'reason', 'moved', 'firstPressGate', 'gateMs', 'provedBy'].includes(k)), []);
+    assert.equal(touched, 0);
+    assert.deepEqual(t.memoryLines(), []);
+  }
 });
 
 test('a console that takes CSI u: every send goes on its first CSI u, and the memory never says a word', async () => {
