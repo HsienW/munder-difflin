@@ -18,10 +18,10 @@
  * every message the socket delivers is reported through `noteDelivered`, so
  * a sweep only asks Slack for what the socket did not already bring in.
  */
-import { request as httpsRequest } from 'node:https';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { stripLeadingMention, withSlackContext, type SlackInboundMessage, type SlackTriggerResult } from './slack';
+import { parseSlackReply, replyString, requestSlackWebApi } from './slackHttp';
 
 // The pure cores. Required, not imported, for the reason slack.ts gives:
 // the sidecars are copied next to the bundle, not bundled.
@@ -88,45 +88,33 @@ export interface PollTimers {
   clearTimeout: (handle: unknown) => void;
 }
 
-export const slackApi: SlackApi = (method, token, params) => new Promise<SlackApiResult>((resolve) => {
-  if (!token) { resolve({ ok: false, error: 'missing token' }); return; }
+export const slackApi: SlackApi = (method, token, params) => {
+  if (!token) return Promise.resolve({ ok: false, error: 'missing token' });
   const body = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) body.set(k, String(v));
-  const data = body.toString();
-  const req = httpsRequest({
-    method: 'POST',
-    hostname: 'slack.com',
-    path: `/api/${method}`,
-    headers: {
-      'content-type': 'application/x-www-form-urlencoded; charset=utf-8',
-      'content-length': Buffer.byteLength(data),
-      authorization: `Bearer ${token}`
+  for (const [k, v] of Object.entries(params ?? {})) body.set(k, String(v));
+  // Settles on every path: a failed call, a quiet socket past the timeout and
+  // a reply cut off mid body all come back as ok:false with the reason, so a
+  // sweep always reaches its finally and arms the next one.
+  return requestSlackWebApi({
+    apiMethod: method,
+    token,
+    contentType: 'application/x-www-form-urlencoded; charset=utf-8',
+    payload: body.toString()
+  }).then(({ status, headers, body: replyBody }): SlackApiResult => {
+    // Slack sends the token's scopes on every Web API response. Read it here
+    // so one auth.test answers "is the token good" AND "what may it do".
+    const rawScopes = headers['x-oauth-scopes'];
+    const scopes = typeof rawScopes === 'string'
+      ? rawScopes.split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined;
+    if (status === 429) {
+      return { ok: false, error: 'ratelimited', status, retryAfterMs: core.retryAfterFromHeader(headers['retry-after']) };
     }
-  }, (res) => {
-    const chunks: Buffer[] = [];
-    res.on('data', (c: Buffer) => chunks.push(c));
-    res.on('end', () => {
-      const status = res.statusCode ?? 0;
-      // Slack sends the token's scopes on every Web API response. Read it here
-      // so one auth.test answers "is the token good" AND "what may it do".
-      const rawScopes = res.headers['x-oauth-scopes'];
-      const scopes = typeof rawScopes === 'string'
-        ? rawScopes.split(',').map((s) => s.trim()).filter(Boolean)
-        : undefined;
-      if (status === 429) {
-        resolve({ ok: false, error: 'ratelimited', status, retryAfterMs: core.retryAfterFromHeader(res.headers['retry-after']) });
-        return;
-      }
-      try {
-        const json = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { ok?: boolean; error?: string };
-        resolve({ ok: json.ok === true, error: json.ok === true ? undefined : (json.error ?? `http ${status}`), status, json, ...(scopes ? { scopes } : {}) });
-      } catch { resolve({ ok: false, error: 'bad response from Slack', status, ...(scopes ? { scopes } : {}) }); }
-    });
-  });
-  req.on('error', (e) => resolve({ ok: false, error: e instanceof Error ? e.message : String(e) }));
-  req.write(data);
-  req.end();
-});
+    const json = parseSlackReply(replyBody);
+    if (!json) return { ok: false, error: 'bad response from Slack', status, ...(scopes ? { scopes } : {}) };
+    return { ok: json.ok === true, error: json.ok === true ? undefined : (replyString(json, 'error') ?? `http ${status}`), status, json, ...(scopes ? { scopes } : {}) };
+  }, (error: unknown): SlackApiResult => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+};
 
 /** Who the token is: the workspace, the bot's handle and its user id (what
  *  `<@…>` mentions carry). Doubles as the Test connection call. */

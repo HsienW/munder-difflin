@@ -19,11 +19,11 @@
  * import so it can be unit-/smoke-tested as a plain Node module.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { request as httpsRequest } from 'node:https';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { BoundPort } from '../shared/boundPort';
 import { keepTunnel, type KeptTunnel } from './tunnel';
 import { isSlackUserId, type SlackPlace, type SlackRef } from '../shared/slackBrief';
+import { parseSlackReply, replyString, requestSlackWebApi } from './slackHttp';
 // NOTE: `tunnelmole` is an ESM-only package. The Electron main process is bundled
 // as CommonJS, so a static `import` gets externalized into `require('tunnelmole')`
 // and throws ERR_REQUIRE_ESM at load. It is imported dynamically inside
@@ -149,8 +149,6 @@ const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
 const REPLAY_WINDOW_SECONDS = 60 * 5;
 /** Cap how long we wait for the public tunnel before giving up (server stays up). */
 const TUNNEL_START_TIMEOUT_MS = 10_000;
-/** Socket inactivity timeout for Slack API calls (matches fetchText.ts's 12s). */
-const SLACK_API_TIMEOUT_MS = 12_000;
 
 export class SlackWebhookServer {
   private server: Server | null = null;
@@ -440,6 +438,28 @@ function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
+const SLACK_JSON_CONTENT_TYPE = 'application/json; charset=utf-8';
+const BAD_SLACK_REPLY = 'bad response from Slack';
+
+/** POST `chat.postMessage` and read Slack's answer. Always resolves: a failed
+ *  call, a timeout, a reply cut off mid body and an unreadable reply all come
+ *  back as ok:false with the reason, which callers treat as transient. */
+function postChatMessage(botToken: string, message: Record<string, string>): Promise<{ ok: boolean; error?: string; channel?: string; ts?: string }> {
+  return requestSlackWebApi({
+    apiMethod: 'chat.postMessage',
+    token: botToken,
+    contentType: SLACK_JSON_CONTENT_TYPE,
+    payload: JSON.stringify(message)
+  }).then(
+    ({ body }) => {
+      const reply = parseSlackReply(body);
+      if (!reply) return { ok: false, error: BAD_SLACK_REPLY };
+      return { ok: reply.ok === true, error: replyString(reply, 'error'), channel: replyString(reply, 'channel'), ts: replyString(reply, 'ts') };
+    },
+    (error: unknown) => ({ ok: false, error: errMsg(error) })
+  );
+}
+
 /**
  * Post a reply into a Slack thread via `chat.postMessage` — a raw `node:https`
  * POST (no `@slack/*` dep), matching the repo's zero-SDK approach. The bot token
@@ -470,35 +490,13 @@ export function postSlackReply(opts: {
     if (!opts.channel?.trim() || !opts.thread_ts?.trim()) {
       resolve({ ok: false, error: 'missing explicit channel or thread_ts' }); return;
     }
-    const body = JSON.stringify({ channel: opts.channel, thread_ts: opts.thread_ts, text: opts.text });
-    const req = httpsRequest({
-      method: 'POST',
-      hostname: 'slack.com',
-      path: '/api/chat.postMessage',
-      headers: {
-        'content-type': 'application/json; charset=utf-8',
-        'content-length': Buffer.byteLength(body),
-        authorization: `Bearer ${opts.botToken}`
-      }
-    }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (c: Buffer) => chunks.push(c));
-      res.on('end', () => {
-        try {
-          const json = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { ok?: boolean; error?: string };
-          resolve({ ok: json.ok === true, error: json.error });
-        } catch { resolve({ ok: false, error: 'bad response from Slack' }); }
-      });
-    });
-    req.on('error', (e) => resolve({ ok: false, error: errMsg(e) }));
-    // Node has no default socket timeout, so a peer that accepts the connection
-    // but never responds would leave this promise pending forever, wedging the
-    // done summary poller (its finally never runs) and hanging the loopback
-    // /reply handler. Destroy with an error so the 'error' handler resolves the
-    // usual transient path.
-    req.setTimeout(SLACK_API_TIMEOUT_MS, () => req.destroy(new Error('timed out')));
-    req.write(body);
-    req.end();
+    // Node has no default socket timeout, and once a reply has started a cut
+    // connection reaches no request handler: either would leave this promise
+    // pending forever, wedging the done summary poller (its finally never runs)
+    // and hanging the loopback /reply handler. postChatMessage settles both as
+    // the usual transient failure.
+    postChatMessage(opts.botToken, { channel: opts.channel, thread_ts: opts.thread_ts, text: opts.text })
+      .then(({ ok, error }) => resolve({ ok, error }));
   }).then((r) => {
     // Recorded after the fact so a ledger fault can never block the post; the
     // sink is wrapped because it is main's code running on Slack's callback.
@@ -521,30 +519,7 @@ export function postSlackDm(opts: { botToken: string; user: string; text: string
     const user = String(opts.user ?? '').trim();
     if (!isSlackUserId(user)) { resolve({ ok: false, error: 'a direct message needs a Slack user id (U… or W…)' }); return; }
     if (!String(opts.text ?? '').trim()) { resolve({ ok: false, error: 'missing text' }); return; }
-    const body = JSON.stringify({ channel: user, text: opts.text });
-    const req = httpsRequest({
-      method: 'POST',
-      hostname: 'slack.com',
-      path: '/api/chat.postMessage',
-      headers: {
-        'content-type': 'application/json; charset=utf-8',
-        'content-length': Buffer.byteLength(body),
-        authorization: `Bearer ${opts.botToken}`
-      }
-    }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (c: Buffer) => chunks.push(c));
-      res.on('end', () => {
-        try {
-          const json = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { ok?: boolean; error?: string; channel?: string; ts?: string };
-          resolve({ ok: json.ok === true, error: json.error, channel: json.channel, ts: json.ts });
-        } catch { resolve({ ok: false, error: 'bad response from Slack' }); }
-      });
-    });
-    req.on('error', (e) => resolve({ ok: false, error: errMsg(e) }));
-    req.setTimeout(SLACK_API_TIMEOUT_MS, () => req.destroy(new Error('timed out')));
-    req.write(body);
-    req.end();
+    postChatMessage(opts.botToken, { channel: user, text: opts.text }).then(resolve);
   }).then((r) => {
     try { postSink?.({ channel: r.channel ?? String(opts.user ?? '').trim(), thread_ts: r.ts ?? '', text: opts.text, ok: r.ok, error: r.error }); } catch { /* ledger only */ }
     return r;
