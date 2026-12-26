@@ -1172,6 +1172,8 @@ function MemoryTab({ godId, who: controlledWho, onWho }: { godId: string; who?: 
   const [textResults, setTextResults] = useState<Array<{ source: string; excerpt: string }>>([]);
   const [textSearched, setTextSearched] = useState(false);
   const [textBusy, setTextBusy] = useState(false);
+  // Why the last text search failed. A failure is not "nothing matched".
+  const [textError, setTextError] = useState<string | null>(null);
 
   useEffect(() => {
     window.cth.hiveMemory(who).then(setMem).catch(() => setMem(''));
@@ -1187,12 +1189,18 @@ function MemoryTab({ godId, who: controlledWho, onWho }: { godId: string; who?: 
   };
 
   const textSearch = async () => {
-    if (!textQuery.trim()) return;
+    if (textBusy || !textQuery.trim()) return;
     setTextBusy(true);
+    setTextError(null);
     try {
       const res = await window.cth.textSearch(textQuery.trim());
       setTextResults(res.ok ? res.results.slice(0, 10) : []);
-    } catch { setTextResults([]); }
+      if (!res.ok) setTextError(res.error || 'search failed');
+    } catch (e) {
+      setTextResults([]);
+      const message = e instanceof Error ? e.message : typeof e === 'string' ? e : '';
+      setTextError(message.trim() || 'search failed');
+    }
     finally { setTextBusy(false); setTextSearched(true); }
   };
 
@@ -1221,7 +1229,12 @@ function MemoryTab({ godId, who: controlledWho, onWho }: { godId: string; who?: 
             ))}
           </div>
         )}
-        {textSearched && textResults.length === 0 && <Muted>{t('commandCenter.nothingMatched')}</Muted>}
+        {textError && (
+          <div style={{ fontSize: 11, color: 'var(--cth-coral)', wordBreak: 'break-word' }}>
+            {t('commandCenter.dispatchFailed', { error: textError })}
+          </div>
+        )}
+        {textSearched && !textBusy && !textError && textResults.length === 0 && <Muted>{t('commandCenter.nothingMatched')}</Muted>}
       </Section>
 
       <Section title={t('commandCenter.semanticSearch')}>

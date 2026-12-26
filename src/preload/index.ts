@@ -1573,7 +1573,9 @@ const api = {
   },
 
   // ─── Full-text search across hive files (board, tasks, memory) ─────────────
-  textSearch: (q: string): Promise<{ ok: boolean; results: Array<{ source: string; excerpt: string }> }> =>
+  /** `ok: false` with `error` when the search failed (a file could not be read,
+   *  or a bad query): not the same as no match. */
+  textSearch: (q: string): Promise<{ ok: boolean; results: Array<{ source: string; excerpt: string }>; error?: string }> =>
     ipcRenderer.invoke('hive:textSearch', q),
 
   // ─── GitHub issue ingestion (gh CLI) ───────────────────────────────────────
