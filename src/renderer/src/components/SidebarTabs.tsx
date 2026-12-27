@@ -1,7 +1,10 @@
+import { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { type SidebarTab } from '@/store/store';
 import { type AccentColorName } from '@/design/tokens';
+import { displayText } from '@/design/displayText';
 import { Icon, type IconName } from './Icon';
+import { keepInView } from './keepInView';
 
 // v0.3.4: the files tab is gone — the per-agent IDE button (header) opens the
 // full Monaco editor + file tree, which superseded the read-only browser.
@@ -22,9 +25,13 @@ export interface SidebarTabsProps {
 
 export function SidebarTabs({ current, accent, onChange }: SidebarTabsProps) {
   const { t } = useTranslation();
+  const rowRef = useRef<HTMLDivElement>(null);
+  useEffect(() => (rowRef.current ? keepInView(rowRef.current, '[aria-current]') : undefined), [current]);
   return (
-    <div style={{
+    <div ref={rowRef} className="cth-scroll-hidden" style={{
       display: 'flex',
+      overflowX: 'auto',
+      overflowY: 'hidden',
       gap: 0,
       background: 'var(--cth-cream-200)',
       boxShadow: 'inset 0 -2px 0 var(--cth-ink-900)',
@@ -36,6 +43,7 @@ export function SidebarTabs({ current, accent, onChange }: SidebarTabsProps) {
           <button
             key={tab.key}
             onClick={() => onChange(tab.key)}
+            aria-current={active ? 'true' : undefined}
             style={{
               flex: 1,
               height: 36,
@@ -46,9 +54,8 @@ export function SidebarTabs({ current, accent, onChange }: SidebarTabsProps) {
               boxShadow: active
                 ? `inset 0 -3px 0 var(--cth-${accent}), inset 1px 0 0 var(--cth-ink-900), inset -1px 0 0 var(--cth-ink-900)`
                 : 'inset 0 0 0 0',
-              fontFamily: 'var(--cth-font-display)',
-              fontSize: 10,
-              lineHeight: '14px',
+              ...displayText(10, 14),
+              whiteSpace: 'nowrap',
               color: active ? 'var(--cth-ink-900)' : 'var(--cth-ink-500)',
               display: 'inline-flex',
               alignItems: 'center',
