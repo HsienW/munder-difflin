@@ -18,7 +18,7 @@ const ts = require('typescript');
 
 const SHARED = path.join(__dirname, '..', 'src', 'shared');
 const out = fs.mkdtempSync(path.join(os.tmpdir(), 'agentprov-'));
-for (const name of ['claudeCommands', 'codexCommands', 'grokCommands', 'agentProvider']) {
+for (const name of ['claudeCommands', 'codexCommands', 'grokCommands', 'commandLine', 'agentProvider']) {
   const src = fs.readFileSync(path.join(SHARED, `${name}.ts`), 'utf8');
   const js = ts.transpileModule(src, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
@@ -134,6 +134,25 @@ test('gemini global auto-mode only fills an absent approval stance', () => {
     ['--approval-mode=plan']
   );
   assert.deepStrictEqual(ap.argsWithAutoModeFlag([], true, 'gemini'), ['--approval-mode=yolo']);
+});
+
+test('a quoted path with a space names its engine, and a saved provider still wins', () => {
+  assert.strictEqual(ap.inferAgentProvider('"C:\\Program Files\\x\\codex.exe" --sandbox read-only'), 'codex');
+  assert.strictEqual(ap.inferAgentProvider("'/Applications/My Tools/gemini' --model pro"), 'gemini');
+  assert.strictEqual(ap.inferAgentProvider('"C:\\My Tools\\my-claude.cmd"'), 'custom');
+  assert.strictEqual(ap.inferAgentProvider('"C:\\Program Files\\x\\codex.exe"', 'custom'), 'custom');
+  assert.strictEqual(ap.inferAgentProvider('"C:\\Program Files\\x\\codex.exe'), 'custom');
+});
+
+test('empty quotes name no engine, and no command at all still means claude', () => {
+  for (const command of ['""', "''", '"" --model opus']) assert.strictEqual(ap.inferAgentProvider(command), 'custom');
+  for (const command of [undefined, '', '  ']) assert.strictEqual(ap.inferAgentProvider(command), 'claude');
+});
+
+test('a quoted path to another engine is not used as the Claude command', () => {
+  const configured = '"C:\\Program Files\\x\\codex.exe" --sandbox read-only';
+  assert.strictEqual(ap.commandForExplicitProvider('claude', configured), 'claude');
+  assert.strictEqual(ap.commandForExplicitProvider('codex', configured), configured);
 });
 
 if (failures > 0) {

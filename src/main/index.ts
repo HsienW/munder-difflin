@@ -654,7 +654,7 @@ function endCliSetup(id: string): { opts: AgentSpawnOptions; owner: Electron.Web
 function runLoginStep(id: string): void {
   const entry = pendingCliSetup.get(id);
   if (!entry) return;
-  const bin = entry.opts.command.trim().split(/\s+/)[0] || entry.opts.command;
+  const bin = entry.opts.command.trim();
   const binPath = ptyManager.commandPath(bin) ?? bin;
   const loginArgs = providerLoginArgs(entry.state.provider);
   // Marked running BEFORE the spawn: a login that exits at once must still
@@ -713,7 +713,7 @@ function openManualSetup(id: string): { ok: boolean; error?: string } {
   let owner: Electron.WebContents | null;
   let state: CliSetupState;
   if (setup && setupCanGoManual(setup.state)) {
-    const bin = setup.opts.command.trim().split(/\s+/)[0] || setup.opts.command;
+    const bin = setup.opts.command.trim();
     const binPath = ptyManager.commandPath(bin) ?? bin;
     const binName = bin.split('/').pop() || bin;
     endCliSetup(id);
@@ -2092,7 +2092,7 @@ ptyManager.setExitHandler((id, exitCode, info) => {
       .catch((e) => console.error('[resume] the fresh start after a refused resume failed:', e));
   }
   if (signInOffer && run) {
-    const bin = run.opts.command.trim().split(/\s+/)[0] || run.opts.command;
+    const bin = run.opts.command.trim();
     const state: CliSetupState = {
       phase: 'signin', provider: run.provider, label: installInfoForProvider(run.provider).label,
       loginCommand: loginCommandLine(bin, run.provider), cause: 'exit',
@@ -4690,7 +4690,7 @@ async function claudeHookTransport(command: string, cwd: string): Promise<HookTr
   await launchEnvReady();
   const endpoint = hookServer.httpEndpoint();
   if (!endpoint) return chooseHookTransport({ endpoint, version: null, allowlistReason: null });
-  const bin = command.trim().split(/\s+/)[0] || command;
+  const bin = command.trim();
   const binPath = ptyManager.commandPath(bin);
   const version = binPath ? await claudeVersionOnce(binPath, ptyManager.childEnv()) : null;
   return chooseHookTransport({
@@ -4860,7 +4860,7 @@ ipcMain.handle('pty:installCli', async (_evt, id: unknown) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
   const paused = pendingCliMissing.get(id);
   if (!paused) return { ok: false, error: 'nothing-to-install' };
-  const bin = paused.opts.command.trim().split(/\s+/)[0] || paused.opts.command;
+  const bin = paused.opts.command.trim();
   await launchEnvReady();
   if (ptyManager.isCommandAvailable(bin)) {
     // Installed by hand since the card was drawn: start it, no installer.

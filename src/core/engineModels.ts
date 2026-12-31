@@ -13,6 +13,7 @@
  * into the answer. A status command is run at most once in `SIGN_IN_KEEP_MS` per engine.
  */
 import { AGENT_PROVIDER_PRESETS, type AgentProvider } from '../shared/agentProvider';
+import { tokenizeCommand } from '../shared/commandLine';
 import { ENGINE_NAME } from '../shared/engine';
 import bakedCatalog from '../shared/modelCatalog.json';
 import { mergeCatalogModels, offeredAtVersion, type CatalogModel, type ModelCatalog } from '../shared/modelCatalogPayload';
@@ -125,7 +126,7 @@ export function createEngineModels(d: EngineModelsDeps): { read(): Promise<Engin
       const providers = catalogProvidersWith(remote);
       const rows = await Promise.all(AGENT_PROVIDER_PRESETS.filter((p) => p.id !== 'custom').map(async (p): Promise<EngineModelsRow> => {
         const command = d.command(p.id).trim() || p.defaultCommand;
-        const program = command.split(/\s+/)[0] ?? '';
+        const program = tokenizeCommand(command)[0] ?? '';
         let installed = false;
         try { installed = program !== '' && d.installed(program); } catch { installed = false; }
         const signedIn = installed ? await signIn(p.id, program) : 'unknown';

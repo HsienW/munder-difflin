@@ -28,6 +28,7 @@ import { pickResumableSession } from '../shared/resumeKey';
 import { chooseResumeSession, providerSessionStore, sessionIdFits, type DirLister, type StoreContext } from '../shared/resumeStore';
 import { slowSpawnDelayMs } from '../shared/restoreSlow';
 import { argsWithAutoModeFlag, inferAgentProvider, isClaudeProvider, nonInteractiveEnvForProvider, providerPreset, installInfoForProvider } from '../shared/agentProvider';
+import { joinCommandLine } from '../shared/commandLine';
 import { buildMissingCliScript, chooseInstallRung, describeMissingCli } from '../main/cliInstall';
 import { isPrintModeRun, type CliSetupState } from '../shared/cliSetup';
 import { checkSignedIn, hasSignInCheck } from '../main/cliReadiness';
@@ -199,7 +200,7 @@ export function createSpawnAgent<O extends PtyOwner>(d: SpawnDeps<O>): (opts: Ag
     // (claude/codex/grok/agy). Non-Claude providers skip every Claude-only spawn step
     // below. Persist the resolved provider onto opts (+ hive meta) so the registry
     // record and downstream provider-aware steps agree on one value.
-    const provider = inferAgentProvider(opts.command, opts.provider ?? opts.hive?.provider);
+    const provider = inferAgentProvider(joinCommandLine([opts.command.trim()]), opts.provider ?? opts.hive?.provider);
     const claudeProvider = isClaudeProvider(provider);
     opts.provider = provider;
     if (opts.hive) opts.hive = { ...opts.hive, provider };
@@ -224,7 +225,7 @@ export function createSpawnAgent<O extends PtyOwner>(d: SpawnDeps<O>): (opts: Ag
     // this id, so when the install PTY exits teardownPty is a harmless no-op (the agent
     // isn't archived and no worktree is torn down) before the relaunch takes over.
     {
-      const bin = opts.command.trim().split(/\s+/)[0] || opts.command;
+      const bin = opts.command.trim();
       // Batch 2, the same rule for the setup panel: an ordinary start of this
       // id (a Restart on a good line, the Start button's own spawn) ends any
       // install or sign in step still recorded, so no panel sits over a
@@ -481,7 +482,7 @@ export function createSpawnAgent<O extends PtyOwner>(d: SpawnDeps<O>): (opts: Ag
     // would sign in somewhere the agent never reads. It is not the agent, so it
     // is never mapped to one (its exit archives nothing) and nothing is resumed.
     if (opts.loginScript !== undefined) {
-      const bin = opts.command.trim().split(/\s+/)[0] || opts.command;
+      const bin = opts.command.trim();
       const binPath = ptyManager.commandPath(bin) ?? bin;
       const checkEnv = ptyManager.childEnv(opts.env);
       // (e): a CLI that says it is signed in (with this agent's own home) needs
