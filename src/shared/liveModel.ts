@@ -14,7 +14,7 @@
  * and every respawn writes it into the command line it replays.
  */
 import { providerPreset, type AgentProvider } from './agentProvider';
-import { tokenizeCommand } from './commandLine';
+import { tokenizeCommand, wordsOf } from './commandLine';
 
 /** The live model in a hook payload, or undefined.
  *   - Claude Code's status line sends `model: { id, display_name }`.
@@ -40,20 +40,6 @@ function quote(token: string): string | null {
   if (dq) return `'${token}'`;
   if (sq || /\s/.test(token)) return `"${token}"`;
   return token;
-}
-
-/** A word of the line WITH where it sits and whether it was quoted. The same
- *  expression `tokenizeCommand` splits with, so the two cannot disagree about
- *  where a word ends; this one just keeps what that one throws away. */
-interface Word { value: string; start: number; end: number; quoted: boolean }
-function wordsOf(line: string): Word[] {
-  const out: Word[] = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(line)) !== null) {
-    out.push({ value: m[1] ?? m[2] ?? m[3], start: m.index, end: m.index + m[0].length, quoted: m[3] === undefined });
-  }
-  return out;
 }
 
 /** CLIs whose help documents a short form of the model flag (checked:
