@@ -152,18 +152,13 @@ function privateGitEnv() {
   fs.writeFileSync(path.join(common, 'config'), privateConfigText(parseConfigList(listed.stdout || ''), GIT_CONFIG_ALLOW), { mode: 0o600 });
   for (const name of ['objects', 'refs', 'logs', 'worktrees', 'reftable', 'lfs']) fs.symlinkSync(path.join(REAL_GIT, name), path.join(common, name), 'junction');
   for (const name of ['packed-refs', 'shallow', 'HEAD']) {
-    // Only a file that is NOT THERE is left out. One that is there and could not be copied is not "none":
-    // git would write a new one in its place, and it would go back over the real file at the end.
+    // Windows: a copy for this run only, never put back. A missing file is left out; any other failure stops the script.
     if (win) { try { fs.copyFileSync(path.join(REAL_GIT, name), path.join(common, name)); } catch (e) { if (!e || e.code !== 'ENOENT') die('A file of this repository (' + name + ') could not be copied. Nothing was run.'); } }
     else fs.symlinkSync(path.join(REAL_GIT, name), path.join(common, name), 'file');
   }
   fs.mkdirSync(path.join(common, 'info'));
   fs.writeFileSync(path.join(common, 'info', 'exclude'), excludeRules(path.join(REAL_GIT, 'info', 'exclude')), { mode: 0o600 });
   PRIVATE = { base, common, env: safeGitEnv({ GIT_DIR: REAL_GIT, GIT_COMMON_DIR: common, GIT_WORK_TREE: ROOT }) };
-  process.on('exit', () => {
-    // Windows: packed-refs was a copy. If git rewrote it, it goes back.
-    if (win) { try { fs.copyFileSync(path.join(common, 'packed-refs'), path.join(REAL_GIT, 'packed-refs')); } catch (e) { /* none */ } }
-  });
   return PRIVATE.env;
 }
 

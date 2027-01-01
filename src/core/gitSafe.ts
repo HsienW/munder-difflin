@@ -73,7 +73,7 @@
  * the copy.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, constants, copyFileSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, copyFileSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { devNull, tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { GIT_CONFIG_ALLOW, gitConfigAllowed, gitConfigKeyKnown, parseConfigList, privateConfigText } from '../shared/gitConfigAllow';
@@ -595,10 +595,7 @@ export function makePrivateRepo(place: RepoPlace, configText: string, excludes: 
       // The main work tree's own HEAD is found in GIT_DIR; this one is only
       // for listing the main work tree from a linked one.
       if (name === 'HEAD' && place.gitDir !== place.commonDir && !isRealFile(join(place.commonDir, name))) continue;
-      // Windows: a copy. Only a file that is NOT THERE is left out. One that is
-      // there and could not be copied (locked, no access) is not "none": git
-      // would write a new one in its place and copyBack would put that over
-      // the real file. Thrown: the run is refused.
+      // Windows: a copy for this run only, never put back. A missing file is left out; any other failure refuses the run.
       if (process.platform === 'win32') { try { copyFileSync(join(place.commonDir, name), join(commonDir, name)); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; } }
       else symlinkSync(join(place.commonDir, name), join(commonDir, name), 'file');
     }
@@ -653,8 +650,8 @@ export type SafeGit =
     cwd: string;
     /** Git's output with the private folder's path put back to the real one. */
     fix: (text: string) => string;
-    /** Call when the run is over: carries over what git wrote to the copy,
-     *  and removes the private folder. Answers what became of the settings
+    /** Call when the run is over: carries over the settings git wrote to the
+     *  copy, and removes the private folder. Answers what became of the settings
      *  git wrote during the run. */
     done: () => Promise<SafeGitDone>;
   }
@@ -1008,7 +1005,6 @@ export async function safeGit(cwd: string, args: string[], opts: SafeGitOptions 
       try { if (hive && sub === 'add') await dropGitlinks(p, place, timeoutMs); } catch { /* the run's own answer stands */ }
       let settings: SettingsCarried = 'not-carried';
       try { settings = await carryOver(p, place, timeoutMs); } catch { /* not carried: said to the caller */ }
-      try { if (process.platform === 'win32') copyBack(p, place); } catch { /* the run's own answer stands */ }
       remove();
       return { settings };
     }
@@ -1033,15 +1029,6 @@ export function mapPrivatePath(text: string, base: string, realParent: string, w
   const spellings = slashed === base ? [base] : [base, slashed];
   const found = new RegExp(spellings.map(escape).join('|'), 'gi');
   return text.replace(found, (m) => (m.includes('/') ? realParent.replace(/\\/g, '/') : realParent));
-}
-
-/** Windows only: `packed-refs` was a copy; if git rewrote it, put it back. */
-function copyBack(p: PrivateRepo, place: RepoPlace): void {
-  const mine = join(p.commonDir, 'packed-refs');
-  if (!isRealFile(mine)) return;
-  const tmp = join(place.commonDir, `packed-refs.md-${process.pid}`);
-  copyFileSync(mine, tmp);
-  renameSync(tmp, join(place.commonDir, 'packed-refs'));
 }
 
 /**
